@@ -1,0 +1,11 @@
+[target.'cfg(all(target_arch = "arm", target_os = "none"))']
+runner = "probe-rs run --chip STM32G431C8 --connect-under-reset"
+
+# Alternatively, use `cargo embed` for RTT logging:
+# runner = "probe-rs run --chip STM32G431C8"
+
+[build]
+target = "thumbv7em-none-eabihf"
+
+[env]
+DEFMT_LOG = "info"

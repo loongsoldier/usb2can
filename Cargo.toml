@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+
+[package]
+edition = "2024"
+name = "usb2can"
+version = "0.1.0"
+authors = ["loongsoldier <zlb@rustsbi.com>"]
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "usb2can"
+test = false
+bench = false
+
+[dependencies]
+defmt = "1.1"
+defmt-rtt = "1.2"
+panic-probe = { version = "1.0", features = ["print-defmt"] }
+
+embedded-hal = "1.0.0"
+embedded-hal-async = "1.0.0"
+embedded-io = "0.7"
+embedded-io-async = "0.7"
+embedded-storage = "0.3.1"
+cortex-m-rt = "0.7.5"
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt", "executor-interrupt"] }
+embassy-sync = { version = "0.8", features = ["defmt"] }
+embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
+embassy-stm32 = { version = "0.6", features = [
+    "defmt", "stm32g431c8", "unstable-pac", "memory-x", "time-driver-any",
+] }
+
+# USB stack
+embassy-usb = { version = "0.6.0", features = ["defmt"] }
+embassy-futures = "0.1"
+embedded-can = "0.4"
+
+# static allocation helpers
+static_cell = "2"
+
+[profile.release]
+debug = 2
+lto = true
+opt-level = 'z'
+
+[profile.dev]
+debug = 2
