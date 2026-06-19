@@ -60,8 +60,17 @@ async fn main(spawner: Spawner) {
 
     // ── RCC ────────────────────────────────────────────────────────────
     let mut config = Config::default();
-    config.rcc.hsi48 = Some(Default::default());
-    config.rcc.mux.fdcansel = rcc::mux::Fdcansel::PCLK1;
+    // PLL: HSI16 / 4 * 85 / 2 = 170 MHz SYSCLK
+    config.rcc.pll = Some(embassy_stm32::rcc::Pll {
+        source: embassy_stm32::rcc::PllSource::HSI,
+        prediv: embassy_stm32::rcc::PllPreDiv::DIV4,
+        mul: embassy_stm32::rcc::PllMul::MUL85,
+        divp: None,
+        divq: None,
+        divr: Some(embassy_stm32::rcc::PllRDiv::DIV2),
+    });
+    config.rcc.hsi48 = Some(Default::default()); // USB 48 MHz
+    config.rcc.mux.fdcansel = rcc::mux::Fdcansel::PCLK1; // FDCAN ← PCLK1 = 170 MHz
     let p = embassy_stm32::init(config);
 
     // ── Status LEDs ────────────────────────────────────────────────────

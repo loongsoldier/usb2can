@@ -169,21 +169,20 @@ fn write_bt_const(buf: &mut [u8]) {
 // ---------------------------------------------------------------------------
 
 pub static BT_CONST_NOMINAL: GsDeviceBtConst = GsDeviceBtConst {
-    feature: (can_flag::LISTEN_ONLY
+    feature: can_flag::LISTEN_ONLY
         | can_flag::LOOP_BACK
         | can_flag::TRIPLE_SAMPLE
         | can_flag::ONE_SHOT
-        | can_flag::HW_TIMESTAMP)
-        .to_le(),
-    fclk_can: FDCAN_CLOCK_HZ.to_le(),
-    tseg1_min: 1u32.to_le(),
-    tseg1_max: 256u32.to_le(),
-    tseg2_min: 1u32.to_le(),
-    tseg2_max: 128u32.to_le(),
-    sjw_max: 128u32.to_le(),
-    brp_min: 1u32.to_le(),
-    brp_max: 512u32.to_le(),
-    brp_inc: 1u32.to_le(),
+        | can_flag::HW_TIMESTAMP,
+    fclk_can: FDCAN_CLOCK_HZ,
+    tseg1_min: 1,
+    tseg1_max: 256,
+    tseg2_min: 1,
+    tseg2_max: 128,
+    sjw_max: 128,
+    brp_min: 1,
+    brp_max: 512,
+    brp_inc: 1,
 };
 
 // ---------------------------------------------------------------------------
@@ -278,7 +277,7 @@ impl Handler for GsUsbHandler {
                 buf[0] = 0; // reserved1
                 buf[1] = 0; // reserved2
                 buf[2] = 0; // reserved3
-                buf[3] = 0; // icount
+                buf[3] = 0; // icount (channels = icount + 1 = 1)
                 buf[4..8].copy_from_slice(&FW_VERSION.to_le_bytes());
                 buf[8..12].copy_from_slice(&HW_VERSION.to_le_bytes());
                 Some(InResponse::Accepted(&buf[..n]))

@@ -39,6 +39,9 @@ pub fn write_u32_le(data: &mut [u8], offset: usize, v: u32) {
 
 /// Build a complete gs_usb wire-format frame (with hardware timestamp).
 ///
+/// All integer parameters are native-endian; they are converted to LE
+/// internally via [`write_u32_le`].
+///
 /// Layout (24 bytes):
 /// ```text
 ///   0..4   echo_id      u32 LE
@@ -53,13 +56,13 @@ pub fn write_u32_le(data: &mut [u8], offset: usize, v: u32) {
 pub fn build_gs_frame(
     buf: &mut [u8],
     echo_id: u32,
-    can_id_le: u32,
+    can_id: u32,
     can_dlc: u8,
     data: &[u8],
     ts_us: u32,
 ) -> usize {
     write_u32_le(buf, 0, echo_id);
-    write_u32_le(buf, 4, can_id_le);
+    write_u32_le(buf, 4, can_id);
     buf[8] = can_dlc;
     buf[9] = 0;
     buf[10] = 0;
@@ -186,7 +189,7 @@ async fn run_bridge(
                 let n = build_gs_frame(
                     &mut tx_buf,
                     ECHO_ID_RX,
-                    can_id_raw.to_le(),
+                    can_id_raw,
                     frame.dlc() as u8,
                     frame.data(),
                     ts.as_micros() as u32,
@@ -216,7 +219,7 @@ async fn run_bridge(
                         let n2 = build_gs_frame(
                             &mut tx_buf,
                             echo_id,
-                            can_id_raw.to_le(),
+                            can_id_raw,
                             dlc,
                             &rx_buf[GS_HEADER_SIZE..GS_HEADER_SIZE + dlen],
                             Instant::now().as_micros() as u32,
