@@ -174,8 +174,8 @@ pub async fn can_bridge(
                     // Buffered mode uses embassy_sync Channel to decouple ISR
                     // from task, avoiding head-of-line blocking when TX mailboxes
                     // are busy (e.g. bus-off retries).
-                    static TX_FD_BUF: StaticCell<TxFdBuf<16>> = StaticCell::new();
-                    static RX_FD_BUF: StaticCell<RxFdBuf<32>> = StaticCell::new();
+                    static TX_FD_BUF: StaticCell<TxFdBuf<32>> = StaticCell::new();
+                    static RX_FD_BUF: StaticCell<RxFdBuf<64>> = StaticCell::new();
                     let tx_fd_buf = TX_FD_BUF.init(TxFdBuf::new());
                     let rx_fd_buf = RX_FD_BUF.init(RxFdBuf::new());
                     let buffered = can.buffered_fd(tx_fd_buf, rx_fd_buf);
@@ -294,7 +294,7 @@ async fn check_can_state(
 /// via error frames. Bus-off recovery is handled automatically by the
 /// FDCAN hardware (embassy-stm32 enables this by default).
 async fn run_bridge(
-    can: BufferedCanFd<'static, 16, 32>,
+    can: BufferedCanFd<'static, 32, 64>,
     ep_in: &mut impl EndpointIn,
     ep_out: &mut impl EndpointOut,
 ) {
