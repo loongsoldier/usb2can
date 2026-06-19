@@ -9,7 +9,6 @@
 
 use core::sync::atomic::Ordering;
 
-use defmt::{Debug2Format, info, warn};
 use embassy_futures::select::{Either3, select3};
 use embassy_stm32::can::enums::BusErrorMode;
 use embassy_stm32::can::frame::FdFrame;
@@ -132,10 +131,6 @@ pub async fn can_bridge(
         match cmd {
             CanCommand::SetBittiming(t) => {
                 let [prop_seg, phase_seg1, phase_seg2, _sjw, brp] = t;
-                // Compute bitrate from host's time-quanta parameters.
-                // FDCAN bit time = (sync_seg(1) + prop_seg + phase_seg1 + phase_seg2) × brp / fclk
-                // embassy-stm32's set_bitrate() auto-computes optimal
-                // NominalBitTiming (87.5% sample point, SJW=1).
                 let tq = 1 + prop_seg + phase_seg1 + phase_seg2;
                 let fdcan_clk = FDCAN_CLOCK_HZ.load(Ordering::Acquire);
                 let br = if brp > 0 && tq > 0 {
@@ -146,10 +141,6 @@ pub async fn can_bridge(
                 if br > 0 {
                     cfg.set_bitrate(br);
                     bitrate_set = true;
-                    info!(
-                        "Bitrate: {} bps (prop={} seg1={} seg2={} sjw={} brp={})",
-                        br, prop_seg, phase_seg1, phase_seg2, _sjw, brp
-                    );
                 }
             }
             CanCommand::SetMode(mode, flags) => match mode {
@@ -170,13 +161,10 @@ pub async fn can_bridge(
                     let listen_only = (flags & can_flag::LISTEN_ONLY) != 0;
 
                     let mode = if loopback {
-                        info!("CAN: internal loopback mode");
                         OperatingMode::InternalLoopbackMode
                     } else if listen_only {
-                        info!("CAN: bus-monitor (listen-only) mode");
                         OperatingMode::BusMonitoringMode
                     } else {
-                        info!("CAN: normal mode");
                         OperatingMode::NormalOperationMode
                     };
 
@@ -257,7 +245,6 @@ async fn check_can_state(
     match new_state {
         s if s == can_state::BUS_OFF as u8 => {
             can_id |= err_mask::BUSOFF;
-            warn!("CAN bus-off (TEC={} REC={})", tec, rec);
         }
         s if s == can_state::ERROR_PASSIVE as u8 => {
             can_id |= err_mask::CRTL | err_mask::CNT;
@@ -267,7 +254,6 @@ async fn check_can_state(
             if rec >= ERR_PASSIVE_THRESHOLD {
                 data[1] |= err_mask::CRTL_RX_PASSIVE;
             }
-            warn!("CAN error-passive (TEC={} REC={})", tec, rec);
         }
         s if s == can_state::ERROR_WARNING as u8 => {
             can_id |= err_mask::CRTL | err_mask::CNT;
@@ -277,13 +263,11 @@ async fn check_can_state(
             if rec >= ERR_WARN_THRESHOLD {
                 data[1] |= err_mask::CRTL_RX_WARNING;
             }
-            warn!("CAN error-warning (TEC={} REC={})", tec, rec);
         }
         _ => {
             // Recovered to error-active
             can_id |= err_mask::CRTL | err_mask::CNT | err_mask::RESTARTED;
             data[1] |= err_mask::CRTL_ACTIVE;
-            info!("CAN error-active (recovered, TEC={} REC={})", tec, rec);
         }
     }
 
@@ -314,7 +298,6 @@ async fn run_bridge(
     ep_in: &mut impl EndpointIn,
     ep_out: &mut impl EndpointOut,
 ) {
-    info!("Bridge active (buffered CAN FD)");
     let properties = can.properties();
     let mut writer = can.writer();
     let reader = can.reader();
@@ -331,7 +314,6 @@ async fn run_bridge(
 
     loop {
         if !SHARED.can_running.load(Ordering::Acquire) {
-            info!("CAN stopped");
             return;
         }
 
@@ -362,9 +344,7 @@ async fn run_bridge(
                 );
                 let _ = ep_in.write(&tx_buf[..n]).await;
             }
-            Either3::First(Err(e)) => {
-                warn!("CAN RX: {:?}", Debug2Format(&e));
-            }
+            Either3::First(Err(_e)) => {}
 
             // ── USB OUT → CAN TX ──────────────────────────────────────
             Either3::Second(Ok(n)) => {
@@ -400,8 +380,7 @@ async fn run_bridge(
                 );
                 let _ = ep_in.write(&tx_buf[..n2]).await;
             }
-            Either3::Second(Err(e)) => {
-                warn!("USB OUT: {:?}", Debug2Format(&e));
+            Either3::Second(Err(_e)) => {
                 Timer::after(Duration::from_millis(10)).await;
             }
 

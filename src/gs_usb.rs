@@ -12,7 +12,6 @@
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-use defmt::info;
 use embassy_stm32::bind_interrupts;
 use embassy_stm32::peripherals;
 use embassy_stm32::usb::{self, Driver};
@@ -274,7 +273,6 @@ impl Handler for GsUsbHandler {
                 if data.len() >= 4
                     && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) == 0x0000beef
                 {
-                    info!("HOST_FORMAT OK");
                     Some(OutResponse::Accepted)
                 } else {
                     Some(OutResponse::Rejected)
@@ -293,7 +291,6 @@ impl Handler for GsUsbHandler {
                 }
                 let mode = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                 let flags = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                info!("MODE: mode={} flags=0x{:08x}", mode, flags);
                 match mode {
                     can_mode::RESET => {
                         SHARED.can_running.store(false, Ordering::Release);

@@ -6,7 +6,6 @@ mod gs_usb;
 
 use core::sync::atomic::Ordering;
 
-use defmt::info;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_stm32::Config;
@@ -58,8 +57,6 @@ async fn usb_run(mut device: embassy_usb::UsbDevice<'static, UsbDriver>) -> ! {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    info!("USB2CAN v1.0.0 (candleLight/gs_usb) UID={}", uid::uid_hex());
-
     // ── RCC ────────────────────────────────────────────────────────────
     let mut config = Config::default();
     // PLL: HSI16 / 4 * 85 / 2 = 170 MHz SYSCLK
@@ -81,7 +78,6 @@ async fn main(spawner: Spawner) {
         .to_hertz()
         .map_or(FDCAN_CLOCK_HZ.load(Ordering::Acquire), |h| h.0);
     FDCAN_CLOCK_HZ.store(fdcan_hz, Ordering::Release);
-    info!("FDCAN clock: {} Hz", fdcan_hz);
 
     // ── Status LEDs ────────────────────────────────────────────────────
     let green = Output::new(p.PA0, Level::High, Speed::High);
@@ -142,8 +138,6 @@ async fn main(spawner: Spawner) {
     // ── FDCAN ──────────────────────────────────────────────────────────
     let mut can_cfg = CanConfigurator::new(p.FDCAN1, p.PB8, p.PB9, Irqs);
     can_cfg.set_bitrate(500_000);
-
-    info!("Ready — waiting for USB host...");
 
     // Run USB stack and CAN bridge concurrently
     join(usb_run(usb), can_bridge(can_cfg, ep_in, ep_out)).await;
