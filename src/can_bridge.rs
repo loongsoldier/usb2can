@@ -13,7 +13,9 @@ use defmt::{Debug2Format, info, warn};
 use embassy_futures::select::{Either3, select3};
 use embassy_stm32::can::enums::BusErrorMode;
 use embassy_stm32::can::frame::FdFrame;
-use embassy_stm32::can::{BufferedCanFd, CanConfigurator, Properties, RxFdBuf, TxFdBuf};
+use embassy_stm32::can::{
+    BufferedCanFd, CanConfigurator, OperatingMode, Properties, RxFdBuf, TxFdBuf,
+};
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::driver::{EndpointIn, EndpointOut};
 use embedded_can::{ExtendedId, Frame as EmbeddedCanFrame, Id, StandardId};
@@ -155,14 +157,30 @@ pub async fn can_bridge(
                     if !bitrate_set {
                         cfg.set_bitrate(500_000);
                     }
+
+                    // Apply mode flags to CAN controller config.
+                    // ONE_SHOT disables automatic retransmission (FDCAN CCCR.DAR).
+                    if (flags & can_flag::ONE_SHOT) != 0 {
+                        cfg.set_config(cfg.config().set_automatic_retransmit(false));
+                    }
+                    // TRIPLE_SAMPLE is a bxCAN feature; FDCAN has no equivalent —
+                    // the flag is accepted but has no effect.
+
                     let loopback = (flags & can_flag::LOOP_BACK) != 0;
-                    let can = if loopback {
+                    let listen_only = (flags & can_flag::LISTEN_ONLY) != 0;
+
+                    let mode = if loopback {
                         info!("CAN: internal loopback mode");
-                        cfg.into_internal_loopback_mode()
+                        OperatingMode::InternalLoopbackMode
+                    } else if listen_only {
+                        info!("CAN: bus-monitor (listen-only) mode");
+                        OperatingMode::BusMonitoringMode
                     } else {
                         info!("CAN: normal mode");
-                        cfg.into_normal_mode()
+                        OperatingMode::NormalOperationMode
                     };
+
+                    let can = cfg.start(mode);
 
                     // Allocate ring buffers and enter buffered CAN FD mode.
                     // Buffered mode uses embassy_sync Channel to decouple ISR

@@ -13,10 +13,10 @@ use embassy_stm32::Config;
 use embassy_stm32::can::CanConfigurator;
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::rcc;
-use embassy_stm32::time::Hertz;
 use embassy_stm32::uid;
 use embassy_stm32::usb::Driver;
 use embassy_time::{Duration, Timer};
+use embassy_usb::msos::{self, windows_version};
 use embassy_usb::{Builder, Config as UsbConfig};
 use static_cell::StaticCell;
 
@@ -76,8 +76,10 @@ async fn main(spawner: Spawner) {
     let p = embassy_stm32::init(config);
 
     let clocks = embassy_stm32::rcc::clocks(&p.RCC);
-    let fdcan_hz: u32 =
-        Option::<Hertz>::from(clocks.pclk1).map_or(FDCAN_CLOCK_HZ.load(Ordering::Acquire), |h| h.0);
+    let fdcan_hz: u32 = clocks
+        .pclk1
+        .to_hertz()
+        .map_or(FDCAN_CLOCK_HZ.load(Ordering::Acquire), |h| h.0);
     FDCAN_CLOCK_HZ.store(fdcan_hz, Ordering::Release);
     info!("FDCAN clock: {} Hz", fdcan_hz);
 
@@ -113,12 +115,23 @@ async fn main(spawner: Spawner) {
         CONTROL_BUF.init([0u8; 64]),
     );
 
+    // ── MS OS 2.0 descriptor: WinUSB compatible ID for Windows driverless ──
+    // Must be called before builder.function() — func borrows builder mutably.
+    builder.msos_descriptor(windows_version::WIN8_1, 0x01);
+
     // Single vendor-specific interface with two bulk endpoints
     let mut func = builder.function(0xFF, 0x00, 0x00);
     let mut iface = func.interface();
     let mut alt = iface.alt_setting(0xFF, 0x00, 0x00, None);
     let ep_in = alt.endpoint_bulk_in(None, 64);
     let ep_out = alt.endpoint_bulk_out(None, 64);
+
+    func.msos_feature(msos::CompatibleIdFeatureDescriptor::new("WINUSB", ""));
+    func.msos_feature(msos::RegistryPropertyFeatureDescriptor::new(
+        "DeviceInterfaceGUID",
+        msos::PropertyData::RegMultiSz(&["{34555343-4341-4E44-A753-553035343030}"]),
+    ));
+
     drop(func);
 
     static HANDLER: StaticCell<GsUsbHandler> = StaticCell::new();
