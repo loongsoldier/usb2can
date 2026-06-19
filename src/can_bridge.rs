@@ -9,7 +9,7 @@
 
 use core::sync::atomic::Ordering;
 
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, select};
 use embassy_stm32::can::enums::BusErrorMode;
 use embassy_stm32::can::frame::FdFrame;
 use embassy_stm32::can::{
@@ -290,9 +290,12 @@ async fn check_can_state(
 
 /// Phase 2: Bidirectional CAN ↔ USB forwarding with TX echo.
 ///
-/// Monitors CAN bus state and reports error state changes to the host
-/// via error frames. Bus-off recovery is handled automatically by the
-/// FDCAN hardware (embassy-stm32 enables this by default).
+/// - **P0 batch drain**: uses `try_receive()` to drain all queued CAN RX
+///   frames before flushing them in a single USB IN transfer.
+/// - **P2 idle state check**: bus-off / error-passive detection only runs
+///   on the idle timer branch (50 ms) — not in the hot data path.
+/// - Bus-off recovery is handled automatically by the FDCAN hardware
+///   (embassy-stm32 enables this by default).
 async fn run_bridge(
     can: BufferedCanFd<'static, 64, 64>,
     ep_in: &mut impl EndpointIn,
@@ -303,8 +306,9 @@ async fn run_bridge(
     let reader = can.reader();
     // `can` must stay alive: properties, writer, and reader all borrow it
 
+    // Batch buffer for USB IN — holds up to 21 CAN frames (512 / 24)
+    let mut tx_buf = [0u8; 512];
     let mut rx_buf = [0u8; GS_FRAME_TS_SIZE];
-    let mut tx_buf = [0u8; GS_FRAME_TS_SIZE];
 
     // CAN bus state tracking
     let mut last_state: u8 = can_state::ERROR_ACTIVE as u8;
@@ -317,89 +321,89 @@ async fn run_bridge(
             return;
         }
 
-        // Three-way select: CAN RX | USB OUT | periodic state check (10ms)
-        match select3(
-            reader.receive(),
-            ep_out.read(&mut rx_buf),
-            Timer::after(Duration::from_millis(10)),
-        )
-        .await
-        {
-            // ── CAN RX → USB IN ────────────────────────────────────────
-            Either3::First(Ok(envelope)) => {
-                let (frame, _ts) = envelope.parts();
-                let can_id_raw = match *frame.id() {
-                    Id::Standard(sid) => u32::from(sid.as_raw()),
-                    Id::Extended(eid) => eid.as_raw() | CAN_EFF_FLAG,
-                };
-                // Use Instant::now() for unified timestamps — same clock
-                // source as TX echo (matching candleLight timer_get())
-                let n = build_gs_frame(
-                    &mut tx_buf,
-                    ECHO_ID_RX,
-                    can_id_raw,
-                    frame.dlc() as u8,
-                    frame.data(),
-                    Instant::now().as_micros() as u32,
-                );
-                let _ = ep_in.write(&tx_buf[..n]).await;
+        // ── P0: Batch drain all queued CAN RX frames ──────────────────
+        let mut tx_pos = 0usize;
+        loop {
+            if tx_pos + GS_FRAME_TS_SIZE > tx_buf.len() {
+                break; // batch buffer full — flush below
             }
-            Either3::First(Err(_e)) => {}
-
-            // ── USB OUT → CAN TX ──────────────────────────────────────
-            Either3::Second(Ok(n)) => {
-                if n < GS_HEADER_SIZE {
-                    continue;
+            match reader.try_receive() {
+                Ok(Ok(envelope)) => {
+                    let (frame, _ts) = envelope.parts();
+                    let can_id_raw = match *frame.id() {
+                        Id::Standard(sid) => u32::from(sid.as_raw()),
+                        Id::Extended(eid) => eid.as_raw() | CAN_EFF_FLAG,
+                    };
+                    tx_pos += build_gs_frame(
+                        &mut tx_buf[tx_pos..],
+                        ECHO_ID_RX,
+                        can_id_raw,
+                        frame.dlc() as u8,
+                        frame.data(),
+                        Instant::now().as_micros() as u32,
+                    );
                 }
-                let echo_id = read_u32_le(&rx_buf, 0);
-                if echo_id == ECHO_ID_RX {
-                    continue;
-                }
-                let can_id_raw = read_u32_le(&rx_buf, 4);
-                let dlc = rx_buf[8];
-                let dlen = (dlc as usize).min(CAN_DATA_MAX);
-
-                // Skip CAN TX while in bus-off — the FDCAN hardware will
-                // reject the frame, and the host will timeout waiting for
-                // the echo. Let the host discover bus-off via error frames.
-                if !matches!(properties.bus_error_mode(), BusErrorMode::BusOff) {
-                    if let Some(frame) = frame_from_wire(&rx_buf[..n]) {
-                        writer.write(frame).await;
-                    }
-                }
-
-                // Always send echo — the gs_usb driver uses it for flow
-                // control, not as a CAN TX success indicator.
-                let n2 = build_gs_frame(
-                    &mut tx_buf,
-                    echo_id,
-                    can_id_raw,
-                    dlc,
-                    &rx_buf[GS_HEADER_SIZE..GS_HEADER_SIZE + dlen],
-                    Instant::now().as_micros() as u32,
-                );
-                let _ = ep_in.write(&tx_buf[..n2]).await;
-            }
-            Either3::Second(Err(_e)) => {
-                Timer::after(Duration::from_millis(10)).await;
-            }
-
-            // ── Periodic state check (10 ms) ───────────────────────────
-            Either3::Third(()) => {
-                // Fall through: check CAN state below
+                Ok(Err(_)) => continue, // bus error on RX, skip
+                Err(_) => break,        // channel empty
             }
         }
 
-        // After every iteration (data or timer), check for CAN state changes.
-        // This is a fast register read — does not block.
-        check_can_state(
-            properties,
-            &mut last_state,
-            &mut last_tec,
-            &mut last_rec,
-            ep_in,
-            &mut tx_buf,
+        // Flush batched RX frames to USB host
+        if tx_pos > 0 {
+            let _ = ep_in.write(&tx_buf[..tx_pos]).await;
+        }
+
+        // ── USB OUT → CAN TX + echo, or idle state check ──────────────
+        match select(
+            ep_out.read(&mut rx_buf),
+            Timer::after(Duration::from_millis(50)),
         )
-        .await;
+        .await
+        {
+            Either::First(Ok(n)) => {
+                if n >= GS_HEADER_SIZE {
+                    let echo_id = read_u32_le(&rx_buf, 0);
+                    if echo_id != ECHO_ID_RX {
+                        let can_id_raw = read_u32_le(&rx_buf, 4);
+                        let dlc = rx_buf[8];
+                        let dlen = (dlc as usize).min(CAN_DATA_MAX);
+
+                        // Skip CAN TX while in bus-off
+                        if !matches!(properties.bus_error_mode(), BusErrorMode::BusOff) {
+                            if let Some(frame) = frame_from_wire(&rx_buf[..n]) {
+                                writer.write(frame).await;
+                            }
+                        }
+
+                        // Echo — batched with next RX drain's flush
+                        let n2 = build_gs_frame(
+                            &mut tx_buf,
+                            echo_id,
+                            can_id_raw,
+                            dlc,
+                            &rx_buf[GS_HEADER_SIZE..GS_HEADER_SIZE + dlen],
+                            Instant::now().as_micros() as u32,
+                        );
+                        let _ = ep_in.write(&tx_buf[..n2]).await;
+                    }
+                }
+            }
+            Either::First(Err(_)) => {
+                Timer::after(Duration::from_millis(10)).await;
+            }
+
+            // ── P2: State check only on idle timeout (50 ms) ───────────
+            Either::Second(()) => {
+                check_can_state(
+                    properties,
+                    &mut last_state,
+                    &mut last_tec,
+                    &mut last_rec,
+                    ep_in,
+                    &mut rx_buf,
+                )
+                .await;
+            }
+        }
     }
 }
