@@ -10,7 +10,7 @@
 //! - Interrupt bindings and driver type alias
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use defmt::info;
 use embassy_stm32::bind_interrupts;
@@ -57,6 +57,9 @@ pub mod can_flag {
 
 pub mod can_state {
     pub const ERROR_ACTIVE: u32 = 0;
+    pub const ERROR_WARNING: u32 = 1;
+    pub const ERROR_PASSIVE: u32 = 2;
+    pub const BUS_OFF: u32 = 3;
     pub const STOPPED: u32 = 4;
 }
 
@@ -125,6 +128,38 @@ pub const HW_VERSION: u32 = 0x0001_0000;
 /// Linux can.h CAN ID flags
 pub const CAN_EFF_FLAG: u32 = 0x80000000;
 pub const CAN_RTR_FLAG: u32 = 0x40000000;
+pub const CAN_ERR_FLAG: u32 = 0x20000000;
+
+// ── Linux can.h error mask / status bits (used in error frame data[1]) ──
+pub mod err_mask {
+    /// Bus-off event
+    pub const BUSOFF: u32 = 0x40;
+    /// Controller problems + error counter info present
+    pub const CRTL: u32 = 0x04;
+    /// TX/RX error counter values in data[6..7]
+    pub const CNT: u32 = 0x200;
+    /// Controller restarted after bus-off
+    pub const RESTARTED: u32 = 0x100;
+    /// Reached warning level for TX errors
+    pub const CRTL_TX_WARNING: u8 = 0x08;
+    /// Reached warning level for RX errors
+    pub const CRTL_RX_WARNING: u8 = 0x04;
+    /// Reached error passive status TX
+    pub const CRTL_TX_PASSIVE: u8 = 0x20;
+    /// Reached error passive status RX
+    pub const CRTL_RX_PASSIVE: u8 = 0x10;
+    /// Recovered to error active state
+    pub const CRTL_ACTIVE: u8 = 0x40;
+}
+
+/// CAN error frame DLC is always 8
+pub const CAN_ERR_DLC: u8 = 8;
+
+/// Error thresholds per ISO 11898-1
+pub const ERR_WARN_THRESHOLD: u8 = 96;
+pub const ERR_PASSIVE_THRESHOLD: u8 = 128;
+#[allow(dead_code)]
+pub const BUS_OFF_THRESHOLD: u8 = 255;
 
 // ---------------------------------------------------------------------------
 // Safe wire-format (de)serialization helpers
@@ -200,6 +235,12 @@ pub enum CanCommand {
 pub struct Shared {
     pub can_cmd_signal: Signal<CriticalSectionRawMutex, CanCommand>,
     pub can_running: AtomicBool,
+    /// FDCAN_ECR.TEC — transmit error counter
+    pub tx_error_count: AtomicU8,
+    /// FDCAN_ECR.REC — receive error counter
+    pub rx_error_count: AtomicU8,
+    /// gs_can_state: 0=ErrorActive, 1=ErrorWarning, 2=ErrorPassive, 3=BusOff, 4=Stopped
+    pub bus_state: AtomicU8,
 }
 
 impl Shared {
@@ -207,6 +248,9 @@ impl Shared {
         Self {
             can_cmd_signal: Signal::new(),
             can_running: AtomicBool::new(false),
+            tx_error_count: AtomicU8::new(0),
+            rx_error_count: AtomicU8::new(0),
+            bus_state: AtomicU8::new(can_state::STOPPED as u8),
         }
     }
 }
@@ -250,8 +294,16 @@ impl Handler for GsUsbHandler {
                 let flags = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
                 info!("MODE: mode={} flags=0x{:08x}", mode, flags);
                 match mode {
-                    can_mode::RESET => SHARED.can_running.store(false, Ordering::Release),
-                    can_mode::START => SHARED.can_running.store(true, Ordering::Release),
+                    can_mode::RESET => {
+                        SHARED.can_running.store(false, Ordering::Release);
+                        SHARED.tx_error_count.store(0, Ordering::Release);
+                        SHARED.rx_error_count.store(0, Ordering::Release);
+                        SHARED.bus_state.store(can_state::STOPPED as u8, Ordering::Release);
+                    }
+                    can_mode::START => {
+                        SHARED.can_running.store(true, Ordering::Release);
+                        SHARED.bus_state.store(can_state::ERROR_ACTIVE as u8, Ordering::Release);
+                    }
                     _ => return Some(OutResponse::Rejected),
                 }
                 SHARED
@@ -302,14 +354,22 @@ impl Handler for GsUsbHandler {
                 if buf.len() < n {
                     return Some(InResponse::Rejected);
                 }
-                let s = if SHARED.can_running.load(Ordering::Acquire) {
-                    can_state::ERROR_ACTIVE
+                let state: u32 = if SHARED.can_running.load(Ordering::Acquire) {
+                    match SHARED.bus_state.load(Ordering::Acquire) {
+                        0 => can_state::ERROR_ACTIVE,
+                        1 => can_state::ERROR_WARNING,
+                        2 => can_state::ERROR_PASSIVE,
+                        3 => can_state::BUS_OFF,
+                        _ => can_state::ERROR_ACTIVE,
+                    }
                 } else {
                     can_state::STOPPED
                 };
-                buf[0..4].copy_from_slice(&s.to_le_bytes());
-                buf[4..8].copy_from_slice(&0u32.to_le_bytes());
-                buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+                let rx: u32 = SHARED.rx_error_count.load(Ordering::Acquire) as u32;
+                let tx: u32 = SHARED.tx_error_count.load(Ordering::Acquire) as u32;
+                buf[0..4].copy_from_slice(&state.to_le_bytes());
+                buf[4..8].copy_from_slice(&rx.to_le_bytes());
+                buf[8..12].copy_from_slice(&tx.to_le_bytes());
                 Some(InResponse::Accepted(&buf[..n]))
             }
             _ => Some(InResponse::Rejected),
@@ -318,6 +378,9 @@ impl Handler for GsUsbHandler {
 
     fn reset(&mut self) {
         SHARED.can_running.store(false, Ordering::Release);
+        SHARED.tx_error_count.store(0, Ordering::Release);
+        SHARED.rx_error_count.store(0, Ordering::Release);
+        SHARED.bus_state.store(can_state::STOPPED as u8, Ordering::Release);
     }
 }
 
