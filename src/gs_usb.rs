@@ -64,7 +64,7 @@ pub mod can_state {
 // Packed wire-format structures (all little-endian)
 // ---------------------------------------------------------------------------
 
-#[repr(C, packed)]
+#[repr(C)]
 pub struct GsDeviceConfig {
     pub reserved1: u8,
     pub reserved2: u8,
@@ -74,7 +74,7 @@ pub struct GsDeviceConfig {
     pub hw_version: u32,
 }
 
-#[repr(C, packed)]
+#[repr(C)]
 pub struct GsDeviceBittiming {
     pub prop_seg: u32,
     pub phase_seg1: u32,
@@ -83,7 +83,7 @@ pub struct GsDeviceBittiming {
     pub brp: u32,
 }
 
-#[repr(C, packed)]
+#[repr(C)]
 pub struct GsDeviceBtConst {
     pub feature: u32,
     pub fclk_can: u32,
@@ -97,7 +97,7 @@ pub struct GsDeviceBtConst {
     pub brp_inc: u32,
 }
 
-#[repr(C, packed)]
+#[repr(C)]
 pub struct GsDeviceState {
     pub state: u32,
     pub rxerr: u32,
@@ -125,6 +125,44 @@ pub const HW_VERSION: u32 = 0x0001_0000;
 /// Linux can.h CAN ID flags
 pub const CAN_EFF_FLAG: u32 = 0x80000000;
 pub const CAN_RTR_FLAG: u32 = 0x40000000;
+
+// ---------------------------------------------------------------------------
+// Safe wire-format (de)serialization helpers
+// ---------------------------------------------------------------------------
+
+/// Read a little-endian `u32` from a byte slice at `offset`.
+fn read_u32_le_at(data: &[u8], offset: usize) -> Option<u32> {
+    let b = data.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Deserialize a `GsDeviceBittiming` from a USB control OUT transfer.
+fn read_bittiming(data: &[u8]) -> Option<[u32; 5]> {
+    if data.len() < size_of::<GsDeviceBittiming>() {
+        return None;
+    }
+    Some([
+        read_u32_le_at(data, 0)?,
+        read_u32_le_at(data, 4)?,
+        read_u32_le_at(data, 8)?,
+        read_u32_le_at(data, 12)?,
+        read_u32_le_at(data, 16)?,
+    ])
+}
+
+/// Serialize `BT_CONST_NOMINAL` fields into a response buffer.
+fn write_bt_const(buf: &mut [u8]) {
+    buf[0..4].copy_from_slice(&BT_CONST_NOMINAL.feature.to_le_bytes());
+    buf[4..8].copy_from_slice(&BT_CONST_NOMINAL.fclk_can.to_le_bytes());
+    buf[8..12].copy_from_slice(&BT_CONST_NOMINAL.tseg1_min.to_le_bytes());
+    buf[12..16].copy_from_slice(&BT_CONST_NOMINAL.tseg1_max.to_le_bytes());
+    buf[16..20].copy_from_slice(&BT_CONST_NOMINAL.tseg2_min.to_le_bytes());
+    buf[20..24].copy_from_slice(&BT_CONST_NOMINAL.tseg2_max.to_le_bytes());
+    buf[24..28].copy_from_slice(&BT_CONST_NOMINAL.sjw_max.to_le_bytes());
+    buf[28..32].copy_from_slice(&BT_CONST_NOMINAL.brp_min.to_le_bytes());
+    buf[32..36].copy_from_slice(&BT_CONST_NOMINAL.brp_max.to_le_bytes());
+    buf[36..40].copy_from_slice(&BT_CONST_NOMINAL.brp_inc.to_le_bytes());
+}
 
 // ---------------------------------------------------------------------------
 // Pre-computed bit-timing constants descriptor
@@ -199,17 +237,9 @@ impl Handler for GsUsbHandler {
                 }
             }
             breq::BITTIMING => {
-                if data.len() < size_of::<GsDeviceBittiming>() {
+                let Some(t) = read_bittiming(data) else {
                     return Some(OutResponse::Rejected);
-                }
-                let bt = unsafe { &*(data.as_ptr() as *const GsDeviceBittiming) };
-                let t = [
-                    u32::from_le(bt.prop_seg),
-                    u32::from_le(bt.phase_seg1),
-                    u32::from_le(bt.phase_seg2),
-                    u32::from_le(bt.sjw),
-                    u32::from_le(bt.brp),
-                ];
+                };
                 SHARED.can_cmd_signal.signal(CanCommand::SetBittiming(t));
                 Some(OutResponse::Accepted)
             }
@@ -240,20 +270,17 @@ impl Handler for GsUsbHandler {
         }
         match req.request {
             breq::DEVICE_CONFIG => {
-                let cfg = GsDeviceConfig {
-                    reserved1: 0,
-                    reserved2: 0,
-                    reserved3: 0,
-                    icount: 0,
-                    sw_version: FW_VERSION.to_le(),
-                    hw_version: HW_VERSION.to_le(),
-                };
                 let n = size_of::<GsDeviceConfig>();
                 if buf.len() < n {
                     return Some(InResponse::Rejected);
                 }
-                let src = unsafe { core::slice::from_raw_parts(&cfg as *const _ as *const u8, n) };
-                buf[..n].copy_from_slice(src);
+                // Serialize GsDeviceConfig into buffer (safe, no pointer casts)
+                buf[0] = 0; // reserved1
+                buf[1] = 0; // reserved2
+                buf[2] = 0; // reserved3
+                buf[3] = 0; // icount
+                buf[4..8].copy_from_slice(&FW_VERSION.to_le_bytes());
+                buf[8..12].copy_from_slice(&HW_VERSION.to_le_bytes());
                 Some(InResponse::Accepted(&buf[..n]))
             }
             breq::BT_CONST => {
@@ -261,10 +288,7 @@ impl Handler for GsUsbHandler {
                 if buf.len() < n {
                     return Some(InResponse::Rejected);
                 }
-                let src = unsafe {
-                    core::slice::from_raw_parts(&BT_CONST_NOMINAL as *const _ as *const u8, n)
-                };
-                buf[..n].copy_from_slice(src);
+                write_bt_const(buf);
                 Some(InResponse::Accepted(&buf[..n]))
             }
             breq::TIMESTAMP => {
@@ -284,14 +308,9 @@ impl Handler for GsUsbHandler {
                 } else {
                     can_state::STOPPED
                 };
-                let state = GsDeviceState {
-                    state: s.to_le(),
-                    rxerr: 0u32.to_le(),
-                    txerr: 0u32.to_le(),
-                };
-                let src =
-                    unsafe { core::slice::from_raw_parts(&state as *const _ as *const u8, n) };
-                buf[..n].copy_from_slice(src);
+                buf[0..4].copy_from_slice(&s.to_le_bytes());
+                buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+                buf[8..12].copy_from_slice(&0u32.to_le_bytes());
                 Some(InResponse::Accepted(&buf[..n]))
             }
             _ => Some(InResponse::Rejected),

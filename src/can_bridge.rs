@@ -92,11 +92,11 @@ fn frame_from_wire(data: &[u8]) -> Option<embassy_stm32::can::frame::Frame> {
             embassy_stm32::can::frame::Frame::new_extended(raw_id, payload).ok()
         }
     } else {
-        let sid = StandardId::new(raw_id as u16)?;
+        let sid = StandardId::new((raw_id & 0x7FF) as u16)?;
         if is_rtr {
             embassy_stm32::can::frame::Frame::new_remote(sid, dlen).ok()
         } else {
-            embassy_stm32::can::frame::Frame::new_standard(raw_id as u16, payload).ok()
+            embassy_stm32::can::frame::Frame::new_standard((raw_id & 0x7FF) as u16, payload).ok()
         }
     }
 }
