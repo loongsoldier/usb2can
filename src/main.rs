@@ -13,6 +13,7 @@ use embassy_stm32::Config;
 use embassy_stm32::can::CanConfigurator;
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::rcc;
+use embassy_stm32::time::Hertz;
 use embassy_stm32::uid;
 use embassy_stm32::usb::Driver;
 use embassy_time::{Duration, Timer};
@@ -20,7 +21,7 @@ use embassy_usb::{Builder, Config as UsbConfig};
 use static_cell::StaticCell;
 
 use crate::can_bridge::can_bridge;
-use crate::gs_usb::{GsUsbHandler, Irqs, SHARED, UsbDriver};
+use crate::gs_usb::{FDCAN_CLOCK_HZ, GsUsbHandler, Irqs, SHARED, UsbDriver};
 
 use {defmt_rtt as _, panic_probe as _};
 
@@ -73,6 +74,12 @@ async fn main(spawner: Spawner) {
     config.rcc.hsi48 = Some(Default::default()); // USB 48 MHz
     config.rcc.mux.fdcansel = rcc::mux::Fdcansel::PCLK1; // FDCAN ← PCLK1 = 170 MHz
     let p = embassy_stm32::init(config);
+
+    let clocks = embassy_stm32::rcc::clocks(&p.RCC);
+    let fdcan_hz: u32 =
+        Option::<Hertz>::from(clocks.pclk1).map_or(FDCAN_CLOCK_HZ.load(Ordering::Acquire), |h| h.0);
+    FDCAN_CLOCK_HZ.store(fdcan_hz, Ordering::Release);
+    info!("FDCAN clock: {} Hz", fdcan_hz);
 
     // ── Status LEDs ────────────────────────────────────────────────────
     let green = Output::new(p.PA0, Level::High, Speed::High);

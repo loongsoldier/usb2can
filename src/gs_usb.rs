@@ -10,7 +10,7 @@
 //! - Interrupt bindings and driver type alias
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use defmt::info;
 use embassy_stm32::bind_interrupts;
@@ -121,7 +121,8 @@ pub const GS_FRAME_TS_SIZE: usize = GS_HEADER_SIZE + CAN_DATA_MAX + 4;
 // Device identity
 // ---------------------------------------------------------------------------
 
-pub const FDCAN_CLOCK_HZ: u32 = 170_000_000;
+// ── Runtime-initialized FDCAN clock (Hz) — set from RCC clocks in main() ──
+pub static FDCAN_CLOCK_HZ: AtomicU32 = AtomicU32::new(170_000_000);
 pub const FW_VERSION: u32 = 0x0001_0000;
 pub const HW_VERSION: u32 = 0x0001_0000;
 
@@ -188,7 +189,7 @@ fn read_bittiming(data: &[u8]) -> Option<[u32; 5]> {
 /// Serialize `BT_CONST_NOMINAL` fields into a response buffer.
 fn write_bt_const(buf: &mut [u8]) {
     buf[0..4].copy_from_slice(&BT_CONST_NOMINAL.feature.to_le_bytes());
-    buf[4..8].copy_from_slice(&BT_CONST_NOMINAL.fclk_can.to_le_bytes());
+    buf[4..8].copy_from_slice(&FDCAN_CLOCK_HZ.load(Ordering::Acquire).to_le_bytes());
     buf[8..12].copy_from_slice(&BT_CONST_NOMINAL.tseg1_min.to_le_bytes());
     buf[12..16].copy_from_slice(&BT_CONST_NOMINAL.tseg1_max.to_le_bytes());
     buf[16..20].copy_from_slice(&BT_CONST_NOMINAL.tseg2_min.to_le_bytes());
@@ -209,7 +210,7 @@ pub static BT_CONST_NOMINAL: GsDeviceBtConst = GsDeviceBtConst {
         | can_flag::TRIPLE_SAMPLE
         | can_flag::ONE_SHOT
         | can_flag::HW_TIMESTAMP,
-    fclk_can: FDCAN_CLOCK_HZ,
+    fclk_can: 0, // filled at runtime by write_bt_const()
     tseg1_min: 1,
     tseg1_max: 256,
     tseg2_min: 1,

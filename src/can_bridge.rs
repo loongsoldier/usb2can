@@ -135,8 +135,9 @@ pub async fn can_bridge(
                 // embassy-stm32's set_bitrate() auto-computes optimal
                 // NominalBitTiming (87.5% sample point, SJW=1).
                 let tq = 1 + prop_seg + phase_seg1 + phase_seg2;
+                let fdcan_clk = FDCAN_CLOCK_HZ.load(Ordering::Acquire);
                 let br = if brp > 0 && tq > 0 {
-                    FDCAN_CLOCK_HZ / (brp * tq)
+                    fdcan_clk / (brp * tq)
                 } else {
                     0
                 };
