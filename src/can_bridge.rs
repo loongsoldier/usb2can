@@ -130,6 +130,10 @@ pub async fn can_bridge(
         match cmd {
             CanCommand::SetBittiming(t) => {
                 let [prop_seg, phase_seg1, phase_seg2, _sjw, brp] = t;
+                // Compute bitrate from host's time-quanta parameters.
+                // FDCAN bit time = (sync_seg(1) + prop_seg + phase_seg1 + phase_seg2) × brp / fclk
+                // embassy-stm32's set_bitrate() auto-computes optimal
+                // NominalBitTiming (87.5% sample point, SJW=1).
                 let tq = 1 + prop_seg + phase_seg1 + phase_seg2;
                 let br = if brp > 0 && tq > 0 {
                     FDCAN_CLOCK_HZ / (brp * tq)
@@ -139,7 +143,10 @@ pub async fn can_bridge(
                 if br > 0 {
                     cfg.set_bitrate(br);
                     bitrate_set = true;
-                    info!("Bitrate: {} bps", br);
+                    info!(
+                        "Bitrate: {} bps (prop={} seg1={} seg2={} sjw={} brp={})",
+                        br, prop_seg, phase_seg1, phase_seg2, _sjw, brp
+                    );
                 }
             }
             CanCommand::SetMode(mode, flags) => match mode {
@@ -319,18 +326,20 @@ async fn run_bridge(
         {
             // ── CAN RX → USB IN ────────────────────────────────────────
             Either3::First(Ok(envelope)) => {
-                let (frame, ts) = envelope.parts();
+                let (frame, _ts) = envelope.parts();
                 let can_id_raw = match *frame.id() {
                     Id::Standard(sid) => u32::from(sid.as_raw()),
                     Id::Extended(eid) => eid.as_raw() | CAN_EFF_FLAG,
                 };
+                // Use Instant::now() for unified timestamps — same clock
+                // source as TX echo (matching candleLight timer_get())
                 let n = build_gs_frame(
                     &mut tx_buf,
                     ECHO_ID_RX,
                     can_id_raw,
                     frame.dlc() as u8,
                     frame.data(),
-                    ts.as_micros() as u32,
+                    Instant::now().as_micros() as u32,
                 );
                 let _ = ep_in.write(&tx_buf[..n]).await;
             }

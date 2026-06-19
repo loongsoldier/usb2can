@@ -13,6 +13,7 @@ use embassy_stm32::Config;
 use embassy_stm32::can::CanConfigurator;
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::rcc;
+use embassy_stm32::uid;
 use embassy_stm32::usb::Driver;
 use embassy_time::{Duration, Timer};
 use embassy_usb::{Builder, Config as UsbConfig};
@@ -56,7 +57,7 @@ async fn usb_run(mut device: embassy_usb::UsbDevice<'static, UsbDriver>) -> ! {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    info!("USB2CAN v1.0.0 (candleLight/gs_usb)");
+    info!("USB2CAN v1.0.0 (candleLight/gs_usb) UID={}", uid::uid_hex());
 
     // ── RCC ────────────────────────────────────────────────────────────
     let mut config = Config::default();
@@ -84,7 +85,7 @@ async fn main(spawner: Spawner) {
     let mut usb_config = UsbConfig::new(0x1209, 0x2323);
     usb_config.manufacturer = Some("Embassy");
     usb_config.product = Some("USB2CAN");
-    usb_config.serial_number = Some("00000001");
+    usb_config.serial_number = Some(uid::uid_hex());
     usb_config.max_power = 100;
     usb_config.composite_with_iads = false;
     usb_config.device_class = 0x00;
