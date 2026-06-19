@@ -8,10 +8,12 @@
 
 use defmt::{Debug2Format, info, warn};
 use embassy_futures::select::{Either, select};
-use embassy_stm32::can::CanConfigurator;
+use embassy_stm32::can::frame::FdFrame;
+use embassy_stm32::can::{BufferedCanFd, CanConfigurator, RxFdBuf, TxFdBuf};
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::driver::{EndpointIn, EndpointOut};
 use embedded_can::{ExtendedId, Frame as EmbeddedCanFrame, Id, StandardId};
+use static_cell::StaticCell;
 
 use crate::gs_usb::{
     CAN_DATA_MAX, CAN_EFF_FLAG, CAN_RTR_FLAG, CanCommand, ECHO_ID_RX, FDCAN_CLOCK_HZ,
@@ -76,8 +78,8 @@ pub fn build_gs_frame(
     GS_FRAME_TS_SIZE
 }
 
-/// Build an embassy-stm32 `Frame` from a gs_usb wire-format OUT transfer.
-fn frame_from_wire(data: &[u8]) -> Option<embassy_stm32::can::frame::Frame> {
+/// Build an embassy-stm32 `FdFrame` from a gs_usb wire-format OUT transfer.
+fn frame_from_wire(data: &[u8]) -> Option<FdFrame> {
     let can_id_raw = read_u32_le(data, 4);
     let dlc = data[8];
     let dlen = (dlc as usize).min(CAN_DATA_MAX);
@@ -90,16 +92,16 @@ fn frame_from_wire(data: &[u8]) -> Option<embassy_stm32::can::frame::Frame> {
     if is_ext {
         let eid = ExtendedId::new(raw_id)?;
         if is_rtr {
-            embassy_stm32::can::frame::Frame::new_remote(eid, dlen).ok()
+            FdFrame::new_remote(eid, dlen).ok()
         } else {
-            embassy_stm32::can::frame::Frame::new_extended(raw_id, payload).ok()
+            FdFrame::new_extended(raw_id, payload).ok()
         }
     } else {
         let sid = StandardId::new((raw_id & 0x7FF) as u16)?;
         if is_rtr {
-            embassy_stm32::can::frame::Frame::new_remote(sid, dlen).ok()
+            FdFrame::new_remote(sid, dlen).ok()
         } else {
-            embassy_stm32::can::frame::Frame::new_standard((raw_id & 0x7FF) as u16, payload).ok()
+            FdFrame::new_standard((raw_id & 0x7FF) as u16, payload).ok()
         }
     }
 }
@@ -148,8 +150,19 @@ pub async fn can_bridge(
                         info!("CAN: normal mode");
                         cfg.into_normal_mode()
                     };
+
+                    // Allocate ring buffers and enter buffered CAN FD mode.
+                    // Buffered mode uses embassy_sync Channel to decouple ISR
+                    // from task, avoiding head-of-line blocking when TX mailboxes
+                    // are busy (e.g. bus-off retries).
+                    static TX_FD_BUF: StaticCell<TxFdBuf<16>> = StaticCell::new();
+                    static RX_FD_BUF: StaticCell<RxFdBuf<32>> = StaticCell::new();
+                    let tx_fd_buf = TX_FD_BUF.init(TxFdBuf::new());
+                    let rx_fd_buf = RX_FD_BUF.init(RxFdBuf::new());
+                    let buffered = can.buffered_fd(tx_fd_buf, rx_fd_buf);
+
                     // Enter operational phase
-                    run_bridge(can, &mut ep_in, &mut ep_out).await;
+                    run_bridge(buffered, &mut ep_in, &mut ep_out).await;
                     return;
                 }
                 _ => {}
@@ -160,12 +173,15 @@ pub async fn can_bridge(
 
 /// Phase 2: Bidirectional CAN ↔ USB forwarding with TX echo.
 async fn run_bridge(
-    can: embassy_stm32::can::Can<'static>,
+    can: BufferedCanFd<'static, 16, 32>,
     ep_in: &mut impl EndpointIn,
     ep_out: &mut impl EndpointOut,
 ) {
-    info!("Bridge active");
-    let (mut tx, mut rx, _props) = can.split();
+    info!("Bridge active (buffered CAN FD)");
+    let mut writer = can.writer();
+    let reader = can.reader();
+    drop(can); // writer & reader now hold the only references
+
     let mut rx_buf = [0u8; GS_FRAME_TS_SIZE];
     let mut tx_buf = [0u8; GS_FRAME_TS_SIZE];
 
@@ -178,7 +194,7 @@ async fn run_bridge(
             return;
         }
 
-        match select(rx.read(), ep_out.read(&mut rx_buf)).await {
+        match select(reader.receive(), ep_out.read(&mut rx_buf)).await {
             // ── CAN RX → USB IN ────────────────────────────────────────
             Either::First(Ok(envelope)) => {
                 let (frame, ts) = envelope.parts();
@@ -213,20 +229,22 @@ async fn run_bridge(
                 let dlc = rx_buf[8];
                 let dlen = (dlc as usize).min(CAN_DATA_MAX);
 
+                // Attempt CAN TX (best-effort; buffer backpressure if full)
                 if let Some(frame) = frame_from_wire(&rx_buf[..n]) {
-                    if tx.write(&frame).await.is_some() {
-                        // TX success → echo confirmation back to host
-                        let n2 = build_gs_frame(
-                            &mut tx_buf,
-                            echo_id,
-                            can_id_raw,
-                            dlc,
-                            &rx_buf[GS_HEADER_SIZE..GS_HEADER_SIZE + dlen],
-                            Instant::now().as_micros() as u32,
-                        );
-                        let _ = ep_in.write(&tx_buf[..n2]).await;
-                    }
+                    writer.write(frame).await;
                 }
+
+                // Always send echo — the gs_usb driver uses it for flow
+                // control, not as a CAN TX success indicator.
+                let n2 = build_gs_frame(
+                    &mut tx_buf,
+                    echo_id,
+                    can_id_raw,
+                    dlc,
+                    &rx_buf[GS_HEADER_SIZE..GS_HEADER_SIZE + dlen],
+                    Instant::now().as_micros() as u32,
+                );
+                let _ = ep_in.write(&tx_buf[..n2]).await;
             }
             Either::Second(Err(e)) => {
                 warn!("USB OUT: {:?}", Debug2Format(&e));
